@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -13,6 +14,12 @@ from app.clients.tinyfish import TinyFishClient
 from app.clients.grok import GrokClient
 from app.core.evidence import NOT_STATED, normalise_whitespace, quote_is_present
 from app.core.urls import canonicalise_url
+from app.stages.s1_profile import fallback_profile, plan_profile
+from app.stages.s2_discovery import discover
+from app.stages.s3_extract import extract_listing
+from app.stages.s4_normalise import deduplicate_and_normalise
+from app.stages.s5_rank import rank_listings
+from app.stages.s6_verify import verify_shortlist
 from app.events import (
     ListingAddedEvent,
     RunCompletedEvent,
@@ -52,7 +59,7 @@ class SearchOrchestrator:
 
     def start(self, request: SearchRequest) -> str:
         run_id = str(uuid4())
-        profile = self._fallback_profile(request)
+        profile = fallback_profile(request)
         self.runs[run_id] = SearchSnapshot(
             run_id=run_id,
             mode=request.mode,
@@ -127,48 +134,29 @@ class SearchOrchestrator:
         self._emit(run_id, StageStartedEvent(
             event="stage_started", run_id=run_id, sequence=1, timestamp=now, stage=StageId.profile,
         ).model_dump(mode="json"))
-        snapshot.profile = await self._plan_profile(request)
+        snapshot.profile = await plan_profile(request, self.grok)
 
         now = datetime.now(timezone.utc)
         self._emit(run_id, StageStartedEvent(
             event="stage_started", run_id=run_id, sequence=2, timestamp=now, stage=StageId.discovery,
         ).model_dump(mode="json"))
-        planned = snapshot.profile.queries[0]
-        try:
-            search_data = await self.tinyfish.search(
-                planned.query,
-                purpose=planned.purpose,
-                location="IN",
-                include_domains=planned.include_domains,
-                exclude_domains=planned.exclude_domains,
-            )
-            snapshot.stats.searches = 1
-        except Exception as exc:
-            error_message = str(exc).strip() or exc.__class__.__name__
-            failure = SourceFailure(
+        candidates, discovery_failures, searches = await discover(
+            self.tinyfish,
+            request,
+            snapshot.profile,
+            config_path=Path(__file__).resolve().parents[2] / "config" / "sources.yaml",
+        )
+        snapshot.stats.searches = searches
+        for failure in discovery_failures:
+            error_message = str(failure).strip() or failure.__class__.__name__
+            snapshot.failures.append(SourceFailure(
                 url=TinyFishSearchURL(),
                 stage=StageId.discovery,
                 code="SEARCH_FAILED",
                 message=error_message,
                 timestamp=datetime.now(timezone.utc),
-            )
-            snapshot.failures.append(failure)
-            snapshot.state = RunState.completed
-            self._emit(run_id, StatsEvent(
-                event="stats", run_id=run_id,
-                sequence=3,
-                timestamp=datetime.now(timezone.utc),
-                stats=snapshot.stats,
-            ).model_dump(mode="json"))
-            self._emit(run_id, RunCompletedEvent(
-                event="run_completed", run_id=run_id,
-                sequence=4,
-                timestamp=datetime.now(timezone.utc),
-            ).model_dump(mode="json"))
-            return
-
-        candidates = self._parse_search(search_data)
-        for candidate in candidates[:1]:
+            ))
+        for candidate in candidates:
             url = candidate["url"]
             now = datetime.now(timezone.utc)
             self._emit(run_id, {
@@ -179,7 +167,7 @@ class SearchOrchestrator:
                 "url": url,
                 "domain": candidate["domain"],
                 "source_type": candidate["source_type"].value,
-                "query": planned.query,
+                "query": candidate["originating_query"],
             })
 
         now = datetime.now(timezone.utc)
@@ -187,8 +175,11 @@ class SearchOrchestrator:
             event="stage_started", run_id=run_id, sequence=len(self.events[run_id]) + 1,
             timestamp=now, stage=StageId.extraction,
         ).model_dump(mode="json"))
-        urls = [candidate["url"] for candidate in candidates[:1]]
+        urls = [candidate["url"] for candidate in candidates[:40]]
         if not urls:
+            snapshot.listings = deduplicate_and_normalise(snapshot.listings)
+            snapshot.listings = await rank_listings(snapshot.listings, request, self.grok)
+            snapshot.listings = await verify_shortlist(self.tinyfish, snapshot.listings)
             snapshot.state = RunState.completed
             self._finish(run_id, snapshot)
             return
@@ -212,6 +203,9 @@ class SearchOrchestrator:
                 timestamp=datetime.now(timezone.utc),
             ))
 
+        snapshot.listings = deduplicate_and_normalise(snapshot.listings)
+        snapshot.listings = await rank_listings(snapshot.listings, request, self.grok)
+        snapshot.listings = await verify_shortlist(self.tinyfish, snapshot.listings)
         snapshot.state = RunState.completed
         self._finish(run_id, snapshot)
 
@@ -268,66 +262,15 @@ class SearchOrchestrator:
             if not isinstance(url, str) or not isinstance(text, str):
                 continue
             candidate = candidates_by_url.get(canonicalise_url(url), {})
-            candidate_title = candidate.get("title")
-            title = (
-                candidate_title
-                if isinstance(candidate_title, str)
-                and 8 <= len(candidate_title) <= 180
-                and quote_is_present(candidate_title, text)
-                else self._title_from_page(text, url)
+            listing = extract_listing(
+                request=request,
+                candidate=candidate,
+                page_url=url,
+                page_text=text,
+                links=links,
             )
-            if title == NOT_STATED:
+            if listing is None:
                 continue
-            evidence_quote = normalise_whitespace(title)
-            if not quote_is_present(evidence_quote, text):
-                continue
-            canonical = canonicalise_url(url)
-            listing_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-            company, company_quote = self._company_from_page(text, candidate_title)
-            location, location_quote = self._location_from_page(text)
-            stipend, stipend_quote = self._stipend_from_page(text)
-            duration, duration_quote = self._duration_from_page(text)
-            skills_required = self._skills_from_page(text)
-            apply_url = self._apply_url(text, canonical, links)
-            evidence: dict[str, dict[str, str]] = {
-                "role_title": {"quote": evidence_quote, "url": canonical},
-            }
-            for field_name, quote in (
-                ("company", company_quote),
-                ("location", location_quote),
-                ("stipend", stipend_quote),
-                ("duration", duration_quote),
-                ("apply_url", apply_url if apply_url != NOT_STATED else None),
-            ):
-                if quote and quote_is_present(normalise_whitespace(quote), text):
-                    evidence[field_name] = {
-                        "quote": normalise_whitespace(quote),
-                        "url": canonical,
-                    }
-            listing = Listing(
-                id=listing_id,
-                search_mode=request.mode,
-                company=company,
-                role_title=title,
-                source_type=candidate.get("source_type", SourceType.platform),
-                source_url=canonical,
-                location=location,
-                work_mode="not_stated",
-                duration=duration,
-                stipend=stipend,
-                eligibility=NOT_STATED,
-                skills_required=skills_required,
-                deadline=NOT_STATED,
-                apply_url=apply_url,
-                preferred_source=apply_url if apply_url != NOT_STATED else canonical,
-                all_source_urls=list(dict.fromkeys(
-                    [canonical, apply_url] if apply_url != NOT_STATED else [canonical]
-                )),
-                retrieved_at=datetime.now(timezone.utc),
-                status=ListingStatus.open,
-                confidence=0.9,
-                evidence=evidence,
-            )
             snapshot.listings.append(listing)
             self._emit(run_id, ListingAddedEvent(
                 event="listing_added", run_id=run_id,
