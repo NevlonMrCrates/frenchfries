@@ -1,0 +1,1 @@
+"""SQLite persistence. Not implemented."""
