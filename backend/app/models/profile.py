@@ -91,10 +91,13 @@ class SearchRequest(BaseModel):
     @field_validator("domains")
     @classmethod
     def preference_domains(cls, values: list[str]) -> list[str]:
-        try:
-            return [check_domain(value) for value in values]
-        except UrlRejected as exc:
-            raise ValueError(str(exc)) from None
+        cleaned: list[str] = []
+        for value in values:
+            text = " ".join(value.strip().split())
+            if text == "":
+                raise ValueError("preferred domain entries must be non-empty")
+            cleaned.append(text)
+        return cleaned
 
     @field_validator("target_companies")
     @classmethod

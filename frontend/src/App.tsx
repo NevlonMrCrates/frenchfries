@@ -539,7 +539,7 @@ function App() {
               <input
                 value={form.domains}
                 onChange={(event) => updateForm("domains", event.target.value)}
-                placeholder="Domains only, separated by commas"
+                placeholder="e.g. Data Science, Backend, Fintech"
               />
             </label>
           </div>

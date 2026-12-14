@@ -52,6 +52,15 @@ def test_public_https_target_is_kept() -> None:
     assert request.target_companies == ["https://example.com/jobs"]
 
 
+def test_preferred_domains_accept_subject_labels_with_spaces() -> None:
+    request = _request(
+        mode="discover",
+        target_companies=[],
+        domains=["Data Science", "Backend", "AI & Machine Learning"],
+    )
+    assert request.domains == ["Data Science", "Backend", "AI & Machine Learning"]
+
+
 def test_listing_missing_text_is_not_stated_and_status_is_unverified() -> None:
     listing = Listing.model_validate(
         {
